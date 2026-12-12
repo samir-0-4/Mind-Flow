@@ -2,6 +2,8 @@
 
 **MindFlow** is a state-of-the-art, real-time physiological analytics platform that tracks and predicts cognitive load, fatigue, and behavioral states using a standard webcam feed. By combining computer vision (MediaPipe) with deep temporal modeling (BiLSTM + Attention), the system provides high-fidelity insights into mental effort and cognitive performance.
 
+🔗 **Live Demo**: https://mind-flow-opal-sigma.vercel.app *(runs in interactive Demo Mode automatically when no FastAPI backend is connected, or connect a backend in Settings / `VITE_API_URL`)*
+
 ---
 
 ## 🚀 Key Features
@@ -108,6 +110,19 @@ cd frontend
 npm install
 ```
 
+Optional environment variables (see `frontend/.env.example`):
+```bash
+VITE_API_URL=https://your-backend-host.example.com
+# Optional explicit WebSocket URL override:
+# VITE_WS_URL=wss://your-backend-host.example.com/ws/stream
+```
+
+### 3. Deployment (Vercel)
+The repository includes a root `vercel.json` configured to build `frontend/` (`npm --prefix frontend ci` & `npm --prefix frontend run build`) and serve `frontend/dist`.
+*   **Live Site**: https://mind-flow-opal-sigma.vercel.app
+*   **Demo Mode**: If no backend is reachable on the live site, the dashboard automatically switches to client-side Demo Mode (30 FPS simulated telemetry, calibration, and a 20s sample replay).
+*   **Custom Backend**: To use the live FastAPI + MediaPipe + PyTorch backend from Vercel, host `backend/` on a WebSocket-capable Python host and set `VITE_API_URL` in Vercel or enter the URL directly in the UI **Settings** modal.
+
 ---
 
 ## 📖 Usage Guide
@@ -151,7 +166,12 @@ ML-project/
 │   ├── vision.py           # Feature extraction (MediaPipe)
 │   └── preprocess.py       # Preprocessing pipeline
 └── frontend/               # React application
-    ├── src/
-    │   ├── components/     # UI & Visualization
-    │   └── store/          # Zustand state management
+    ├── .env.example        # Optional VITE_API_URL / VITE_WS_URL config
+    └── src/
+        ├── components/     # UI & Visualization
+        ├── config/         # Backend URL & connection mode helpers
+        ├── store/          # Zustand state management
+        └── utils/          # Client-side Demo Mode telemetry simulator
 ```
+
+Root also includes `vercel.json` for Vercel frontend deployment.
