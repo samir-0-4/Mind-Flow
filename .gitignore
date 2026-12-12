@@ -27,6 +27,7 @@ backend/ml/checkpoints/
 node_modules/
 dist/
 dist-ssr/
+.vercel
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*

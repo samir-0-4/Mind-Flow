@@ -31,6 +31,15 @@ import BehavioralTimeline from './components/charts/BehavioralTimeline';
 import FeatureStreams from './components/charts/FeatureStreams';
 import AlertManager from './components/alerts/AlertManager';
 import ReplayControls from './components/charts/ReplayControls';
+import {
+  getApiBaseUrl,
+  getWsUrl,
+  getSavedApiUrl,
+  saveApiUrl,
+  getSavedMode,
+  saveMode,
+} from './config/backend';
+import { createDemoSimulator, generateDemoReplayData } from './utils/demoSimulator';
 
 // Score color helper
 function getLoadDetails(score) {
@@ -128,6 +137,7 @@ const PremiumCard = ({ children, title, action, className = "" }) => (
 function App() {
   const webcamRef = useRef(null);
   const wsRef     = useRef(null);
+  const demoSimRef = useRef(createDemoSimulator());
 
   const { 
     isConnected, isStreaming, sessionId, mlReady, 
@@ -145,6 +155,12 @@ function App() {
   const [replaySessionId, setReplaySessionId] = useState('');
   const [replayData, setReplayData]       = useState(null);
   const [sessionTime, setSessionTime]     = useState(0);
+  const [apiUrlInput, setApiUrlInput]     = useState(() => getSavedApiUrl() || getApiBaseUrl());
+  const [activeApiUrl, setActiveApiUrl]   = useState(() => getApiBaseUrl());
+  const [connectionMode, setConnectionMode] = useState(() => getSavedMode()); // 'auto' | 'live' | 'demo'
+  const [demoFallback, setDemoFallback]   = useState(false);
+  const [reconnectTick, setReconnectTick] = useState(0);
+  const isDemoMode = connectionMode === 'demo' || (connectionMode === 'auto' && demoFallback);
 
   // System Performance Telemetry (Fluctuates slightly to feel alive)
   const [sysCpu, setSysCpu] = useState(24);
@@ -192,43 +208,77 @@ function App() {
   };
 
   const triggerCalibration = async () => {
+    if (isDemoMode) {
+      setCalibStatus('calibrating');
+      setCalibProg(0);
+      return;
+    }
     try {
-      await fetch('http://localhost:8000/calibration/start', {
+      const res = await fetch(`${activeApiUrl}/calibration/start`, {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({ user_id: participantId })
       });
+      if (!res.ok) throw new Error('Calibration start failed');
       setCalibStatus('calibrating');
       setCalibProg(0);
-    } catch {}
+    } catch {
+      // Fallback to local calibration preview if backend is unreachable
+      setCalibStatus('calibrating');
+      setCalibProg(0);
+    }
   };
 
   useEffect(() => {
     let t;
     if (calibStatus === 'calibrating') {
-      t = setInterval(async () => {
-        try {
-          const res = await fetch(`http://localhost:8000/calibration/status/${participantId}`);
-          const data = await res.json();
-          if (data.status === 'calibrating') {
-            setCalibProg(data.progress);
-            if (data.progress >= 1.0) {
-              await fetch(`http://localhost:8000/calibration/finish/${participantId}`, { method: 'POST' });
+      if (isDemoMode) {
+        t = setInterval(() => {
+          setCalibProg((prev) => {
+            const next = Math.min(1, prev + 0.05);
+            if (next >= 1) {
               setCalibStatus('done');
             }
-          } else {
-            setCalibStatus(data.status);
-          }
-        } catch {}
-      }, 500);
+            return next;
+          });
+        }, 250);
+      } else {
+        t = setInterval(async () => {
+          try {
+            const res = await fetch(`${activeApiUrl}/calibration/status/${participantId}`);
+            const data = await res.json();
+            if (data.status === 'calibrating') {
+              setCalibProg(data.progress);
+              if (data.progress >= 1.0) {
+                await fetch(`${activeApiUrl}/calibration/finish/${participantId}`, { method: 'POST' });
+                setCalibStatus('done');
+              }
+            } else {
+              setCalibStatus(data.status);
+            }
+          } catch {}
+        }, 500);
+      }
     }
     return () => clearInterval(t);
-  }, [calibStatus, participantId]);
+  }, [calibStatus, participantId, isDemoMode, activeApiUrl]);
 
   useEffect(() => {
-    const ws = new WebSocket('ws://localhost:8000/ws/stream');
+    if (connectionMode === 'demo') {
+      wsRef.current?.close();
+      wsRef.current = null;
+      return undefined;
+    }
+
+    let cancelled = false;
+    let opened = false;
+    const ws = new WebSocket(getWsUrl(activeApiUrl));
+
     ws.onopen = () => {
+      if (cancelled) return;
+      opened = true;
       console.log("WebSocket connected ✓");
+      setDemoFallback(false);
       setConnectionStatus(true);
     };
     ws.onmessage = (e) => {
@@ -243,25 +293,49 @@ function App() {
         console.error("WS Parse Error:", err);
       }
     };
+    ws.onerror = () => {
+      if (!opened && !cancelled && connectionMode === 'auto') {
+        setDemoFallback(true);
+        setConnectionStatus(true);
+      }
+    };
     ws.onclose = () => {
+      if (cancelled) return;
+      if (!opened && connectionMode === 'auto') {
+        console.warn("Backend unreachable — switching to Demo Mode");
+        setDemoFallback(true);
+        setConnectionStatus(true);
+        return;
+      }
       console.warn("WebSocket disconnected ✖");
+      setDemoFallback(false);
       setConnectionStatus(false);
       stopSession(null);
     };
     wsRef.current = ws;
-    return () => ws.close();
-  }, [setConnectionStatus, startSession, stopSession, addFrameData]);
+    return () => {
+      cancelled = true;
+      ws.close();
+    };
+  }, [connectionMode, activeApiUrl, reconnectTick, setConnectionStatus, startSession, stopSession, addFrameData]);
 
   const captureFrame = useCallback(() => {
-    if (!webcamRef.current || (!isStreaming && calibStatus !== 'calibrating') || !isConnected) return;
+    if (!isStreaming && calibStatus !== 'calibrating') return;
+    if (isDemoMode) {
+      if (isStreaming) {
+        addFrameData(demoSimRef.current.nextFrame());
+      }
+      return;
+    }
+    if (!webcamRef.current || !isConnected) return;
     const img = webcamRef.current.getScreenshot();
-    if (img && wsRef.current) {
+    if (img && wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify({ 
         type: "FRAME", data: img, timestamp: Date.now() / 1000,
         metadata: { participant_id: participantId } 
       }));
     }
-  }, [isStreaming, isConnected, calibStatus, participantId]);
+  }, [isStreaming, isConnected, isDemoMode, calibStatus, participantId, addFrameData]);
 
   useEffect(() => {
     if (!isStreaming && calibStatus !== 'calibrating') return;
@@ -271,6 +345,12 @@ function App() {
 
   const handleStart = (e) => {
     e.preventDefault();
+    if (isDemoMode) {
+      demoSimRef.current.reset();
+      startSession(`demo_${Date.now()}`, true);
+      setModalType('none');
+      return;
+    }
     wsRef.current?.send(JSON.stringify({
       type: "START_SESSION",
       metadata: { participant_id: participantId, task_type: taskType, difficulty }
@@ -280,6 +360,11 @@ function App() {
 
   const handleStop = (e) => {
     e.preventDefault();
+    if (isDemoMode) {
+      stopSession(demoSimRef.current.getSummary());
+      setModalType('none');
+      return;
+    }
     wsRef.current?.send(JSON.stringify({
       type: "STOP_SESSION",
       end_metadata: { self_reported_load: parseInt(selfReport) }
@@ -289,13 +374,29 @@ function App() {
   const handleLoadReplay = async (e) => {
     e.preventDefault();
     try {
-      const res = await fetch(`http://localhost:8000/sessions/${participantId}/${replaySessionId}/replay`);
+      const res = await fetch(`${activeApiUrl}/sessions/${participantId}/${replaySessionId}/replay`);
       const data = await res.json();
       if (data.status === 'ok') {
         setReplayData(data);
         setModalType('none');
       } else alert("Session not found.");
-    } catch { alert("Network error."); }
+    } catch { alert("Backend unreachable. Try Demo Replay or configure a running backend URL in Settings."); }
+  };
+
+  const handleLoadDemoReplay = () => {
+    setReplayData(generateDemoReplayData(20));
+    setModalType('none');
+  };
+
+  const handleApplyBackendConfig = (nextMode) => {
+    const modeToSave = nextMode || connectionMode;
+    saveApiUrl(apiUrlInput);
+    saveMode(modeToSave);
+    setActiveApiUrl(getApiBaseUrl(apiUrlInput));
+    setDemoFallback(false);
+    setConnectionStatus(modeToSave === 'demo');
+    setConnectionMode(modeToSave);
+    setReconnectTick((n) => n + 1);
   };
 
   const loadDetails = getLoadDetails(cogLoad);
@@ -343,8 +444,16 @@ function App() {
         <div className="flex items-center gap-6">
           <div className="flex items-center gap-5">
             <div className="flex items-center gap-2">
-              <div className={`w-2 h-2 rounded-full ${isConnected ? 'bg-emerald-500 shadow-[0_0_10px_#10b981]' : 'bg-rose-500 shadow-[0_0_10px_#ef4444]'}`} />
-              <span className="text-[9px] font-black tracking-widest text-slate-400 uppercase">LIVE STREAM</span>
+              <div className={`w-2 h-2 rounded-full ${
+                isDemoMode
+                  ? 'bg-cyan-400 shadow-[0_0_10px_#06b6d4]'
+                  : isConnected
+                    ? 'bg-emerald-500 shadow-[0_0_10px_#10b981]'
+                    : 'bg-rose-500 shadow-[0_0_10px_#ef4444]'
+              }`} />
+              <span className="text-[9px] font-black tracking-widest text-slate-400 uppercase">
+                {isDemoMode ? 'DEMO MODE' : isConnected ? 'LIVE STREAM' : 'DISCONNECTED'}
+              </span>
             </div>
             <div className="text-[9px] font-mono font-black text-slate-400 tracking-wider">30 FPS</div>
             
@@ -690,6 +799,51 @@ function App() {
             >
               <h2 className="text-base font-black text-white uppercase tracking-[0.2em] mb-6 pb-2 border-b border-white/[0.04]">Initialize Research Session</h2>
               <form onSubmit={handleStart} className="flex flex-col gap-5">
+                <div className="bg-white/[0.02] border border-white/[0.06] p-3.5 rounded-lg flex flex-col gap-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[9px] font-black text-slate-400 tracking-widest uppercase">Telemetry Source</span>
+                    <div className="flex gap-1.5">
+                      {['auto', 'live', 'demo'].map((m) => (
+                        <button
+                          key={m}
+                          type="button"
+                          onClick={() => handleApplyBackendConfig(m)}
+                          className={`px-2 py-1 rounded text-[8px] font-black uppercase tracking-wider border transition ${
+                            connectionMode === m
+                              ? 'bg-[#7c3aed]/20 border-[#7c3aed] text-[#a78bfa]'
+                              : 'border-white/[0.08] text-slate-400 hover:text-white'
+                          }`}
+                        >
+                          {m}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={apiUrlInput}
+                      onChange={e => setApiUrlInput(e.target.value)}
+                      placeholder="http://localhost:8000"
+                      className="flex-1 bg-[#070709] border border-white/[0.08] px-3 py-1.5 text-[11px] font-mono text-white rounded-lg outline-none focus:border-[#7c3aed] transition"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => handleApplyBackendConfig('auto')}
+                      className="px-3 py-1.5 border border-white/[0.08] hover:border-[#7c3aed] text-[9px] font-black uppercase text-white rounded-lg transition"
+                    >
+                      Connect
+                    </button>
+                  </div>
+                  <p className="text-[8px] text-slate-500">
+                    {isDemoMode
+                      ? 'Demo Mode active (simulated 30 FPS physiological + BiLSTM telemetry).'
+                      : isConnected
+                        ? `Connected to FastAPI backend at ${activeApiUrl}.`
+                        : `Waiting for backend at ${activeApiUrl}.`}
+                  </p>
+                </div>
+
                 <div>
                   <label className="text-[9px] font-black text-slate-500 tracking-widest uppercase mb-2 block">Subject / Participant ID</label>
                   <div className="flex gap-2">
@@ -723,7 +877,9 @@ function App() {
                 )}
 
                 <div className="flex gap-3 pt-2">
-                  <button type="submit" className="neo-button flex-1">Commence Session</button>
+                  <button type="submit" className="neo-button flex-1">
+                    {isDemoMode ? 'Commence Demo Session' : 'Commence Session'}
+                  </button>
                   <button type="button" onClick={() => setModalType('none')} className="px-4 py-2 border border-white/[0.08] hover:bg-white/[0.02] text-[10px] font-black uppercase text-slate-400 rounded-lg transition">Cancel</button>
                 </div>
               </form>
@@ -785,9 +941,18 @@ function App() {
                     className="w-full bg-[#070709] border border-white/[0.08] px-3.5 py-2.5 text-xs text-white rounded-lg outline-none focus:border-[#7c3aed] transition" 
                   />
                 </div>
-                <div className="flex gap-3 pt-2">
-                  <button type="submit" className="neo-button flex-1">Load Session Timeline</button>
-                  <button type="button" onClick={() => setModalType('none')} className="px-4 py-2 border border-white/[0.08] hover:bg-white/[0.02] text-[10px] font-black uppercase text-slate-400 rounded-lg transition">Cancel</button>
+                <div className="flex flex-col gap-2.5 pt-2">
+                  <div className="flex gap-3">
+                    <button type="submit" className="neo-button flex-1">Load Session Timeline</button>
+                    <button type="button" onClick={() => setModalType('none')} className="px-4 py-2 border border-white/[0.08] hover:bg-white/[0.02] text-[10px] font-black uppercase text-slate-400 rounded-lg transition">Cancel</button>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleLoadDemoReplay}
+                    className="w-full py-2 border border-cyan-500/30 bg-cyan-500/10 hover:bg-cyan-500/20 text-[10px] font-black uppercase tracking-widest text-cyan-300 rounded-lg transition"
+                  >
+                    Load Sample Demo Replay (20s)
+                  </button>
                 </div>
               </form>
             </motion.div>
